@@ -37,7 +37,11 @@ while [ $# -gt 0 ]; do
 done
 
 # --- Derive settings -------------------------------------------------------
-CTX=""; SLOTS=""; KEY=""
+# (awk, not grep -P: BSD grep on macOS has no -P option)
+get_val() { # $1=value-needle $2=compose-file
+  awk -v n="$1" '{ for (i = 1; i < NF; i++) if ($i == n) { print $(i+1); exit } }' "$2"
+}
+CTX=""; SLOTS=""; KEY=""; DERIVED=0
 if [ -f "${DIR}/compose.yaml" ]; then
   CFILE="${DIR}/compose.yaml"
 elif command -v ssh >/dev/null && ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_HOST" true 2>/dev/null; then
@@ -48,11 +52,12 @@ else
 fi
 
 if [ -n "$CFILE" ] && [ -s "$CFILE" ]; then
-  KEY=$(grep -m1 -oP '(?<=--api-key )\S+' "$CFILE" || true)
-  CTX=$(grep -m1 -oP '(?<=-c )\d+' "$CFILE" || true)
-  SLOTS=$(grep -m1 -oP '(?<=-np )\d+' "$CFILE" || true)
-  [ -n "$CFILE" ] && [ "$CFILE" != "${DIR}/compose.yaml" ] && rm -f "$CFILE"
-else
+  KEY=$(get_val '--api-key' "$CFILE" || true)
+  CTX=$(get_val '-c' "$CFILE" || true)
+  SLOTS=$(get_val '-np' "$CFILE" || true)
+  DERIVED=1
+  [ "$CFILE" != "${DIR}/compose.yaml" ] && rm -f "$CFILE"
+elif [ -z "$QWEN_KEY" ]; then
   echo "warning: could not read compose.yaml (local or via ssh ${SSH_HOST}); using defaults" >&2
 fi
 CTX="${CLAUDE_MAX_CONTEXT:-${CTX:-65536}}"
@@ -70,7 +75,8 @@ print_settings() {
   printf 'server:       %s\n' "$SERVER"
   printf 'api-key:      %s\n' "${KEY:+${KEY:0:6}…derived}"
   printf 'model:        qwen4\n'
-  printf 'max context:  %s (from -c %s / -np %s)' "$PER_SLOT" "$CTX" "$SLOTS"
+  printf 'max context:  %s' "$PER_SLOT"
+  if [ "$DERIVED" = "1" ]; then printf ' (from -c %s / -np %s)' "$CTX" "$SLOTS"; else printf ' (default)'; fi
   if [ -n "$COMPACT_WINDOW" ]; then printf ', auto-compact at %s' "$COMPACT_WINDOW"; fi
   if [ -n "$COMPACT_ON_ERROR" ]; then printf ', compact-on-API-error'; fi
   printf '\n'
@@ -91,12 +97,12 @@ EXTRA_ENV=()
 
 exec env \
   ANTHROPIC_BASE_URL="$SERVER" \
-  ANTHROPIC_AUTH_TOKEN="$KEY" \
+  ANTHROPIC_AUTH_TOKEN="${KEY:-${QWEN_KEY:-}}" \
   ANTHROPIC_MODEL=qwen4 \
   ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4 \
   ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4 \
   ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
   CLAUDE_CODE_MAX_CONTEXT_TOKENS="$PER_SLOT" \
   API_TIMEOUT_MS=600000 \
-  "${EXTRA_ENV[@]}" \
-  claude "${CLAUDE_ARGS[@]}"
+  ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
+  claude ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}
