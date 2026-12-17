@@ -1,48 +1,93 @@
 #!/usr/bin/env bash
-# Launch Claude Code against the local Qwen4 llama.cpp server.
+# Launch Claude Code against the Qwen4 llama.cpp server on "omen".
 #
-#   qwen-claude              start Claude Code on the Qwen backend
-#   qwen-claude --show       print the resolved settings and exit
-#   qwen-claude <args>       any other args are passed to the claude CLI
+#   qwen-claude --show                  print resolved settings and exit
+#   qwen-claude --compact-window N      auto-compact when context reaches N tokens
+#   qwen-claude --compact-on-error      only compact when the API rejects as too-long
+#   qwen-claude <other args>            passed through to the claude CLI
 #
-# The API key, context size and slot count are DERIVED from
-# ~/models/qwen4/compose.yaml at launch — rotate the key or change
-# -c/-np there and this launcher follows automatically.
+# Settings are derived live from compose.yaml on the server host:
+# locally, or over SSH from any other machine. Env overrides:
+#
+#   CLAUDE_SERVER=http://omen.local:8090   where the server is
+#   OVEN_SSH_HOST=omen.local               host used to fetch compose.yaml remotely
+#
+# Optional knobs (unset by default; pass-through so plain env vars also work):
+#   CLAUDE_CODE_AUTO_COMPACT_WINDOW            (same as --compact-window)
+#   CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1  (same as --compact-on-error)
 set -euo pipefail
 
 DIR="${HOME}/models/qwen4"
-[ -f "${DIR}/compose.yaml" ] || { echo "compose.yaml not found in ${DIR}" >&2; exit 1; }
+SSH_HOST="${QWEN_SSH_HOST:-omen.local}"
+COMPACT_WINDOW=""
+COMPACT_ON_ERROR=""
 
-# Server: loopback on the box itself, omen.local everywhere else.
+# Args the launcher consumes; everything else goes to the claude CLI.
+CLAUDE_ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --show) MODE_SHOW=1 ;;
+    --compact-window)
+      [ $# -ge 2 ] || { echo "--compact-window needs a number" >&2; exit 1; }
+      COMPACT_WINDOW="$2"; shift ;;
+    --compact-on-error) COMPACT_ON_ERROR=1 ;;
+    *) CLAUDE_ARGS+=("$1") ;;
+  esac
+  shift
+done
+
+# --- Derive settings -------------------------------------------------------
+CTX=""; SLOTS=""; KEY=""
+if [ -f "${DIR}/compose.yaml" ]; then
+  CFILE="${DIR}/compose.yaml"
+elif command -v ssh >/dev/null && ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_HOST" true 2>/dev/null; then
+  CFILE=$(mktemp)
+  ssh -o BatchMode=yes "$SSH_HOST" cat '/home/amoreno/models/qwen4/compose.yaml' > "$CFILE" || true
+else
+  CFILE=""
+fi
+
+if [ -n "$CFILE" ] && [ -s "$CFILE" ]; then
+  KEY=$(grep -m1 -oP '(?<=--api-key )\S+' "$CFILE" || true)
+  CTX=$(grep -m1 -oP '(?<=-c )\d+' "$CFILE" || true)
+  SLOTS=$(grep -m1 -oP '(?<=-np )\d+' "$CFILE" || true)
+  [ -n "$CFILE" ] && [ "$CFILE" != "${DIR}/compose.yaml" ] && rm -f "$CFILE"
+else
+  echo "warning: could not read compose.yaml (local or via ssh ${SSH_HOST}); using defaults" >&2
+fi
+CTX="${CLAUDE_MAX_CONTEXT:-${CTX:-65536}}"
+SLOTS="${SLOTS:-1}"
+PER_SLOT=$(( CTX / (SLOTS > 0 ? SLOTS : 1) ))
+
+# Server: loopback on omen itself, omen.local everywhere else.
 case "$(uname -n)" in
   omen*) SERVER="${CLAUDE_SERVER:-http://127.0.0.1:8090}" ;;
   *)     SERVER="${CLAUDE_SERVER:-http://omen.local:8090}"  ;;
 esac
 
-if [[ "${1:-}" == "--show" ]]; then shift_mode=1; fi
-
-KEY=$(grep -m1 -oP '(?<=--api-key )\S+' "${DIR}/compose.yaml" || true)
-CTX=$(grep -m1 -oP '(?<=-c )\d+' "${DIR}/compose.yaml")
-SLOTS=$(grep -m1 -oP '(?<=-np )\d+' "${DIR}/compose.yaml")
-PER_SLOT=$(( CTX / (SLOTS > 0 ? SLOTS : 1) ))
-
-show_value() { # $1=field $2=value
-  [[ "${shift_mode:-}" == "1" ]] || return 0
-  printf '%s: %s\n' "$1" "$2"
+# --- Show / sanity ---------------------------------------------------------
+print_settings() {
+  printf 'server:       %s\n' "$SERVER"
+  printf 'api-key:      %s\n' "${KEY:+${KEY:0:6}…derived}"
+  printf 'model:        qwen4\n'
+  printf 'max context:  %s (from -c %s / -np %s)' "$PER_SLOT" "$CTX" "$SLOTS"
+  if [ -n "$COMPACT_WINDOW" ]; then printf ', auto-compact at %s' "$COMPACT_WINDOW"; fi
+  if [ -n "$COMPACT_ON_ERROR" ]; then printf ', compact-on-API-error'; fi
+  printf '\n'
 }
-show_value "server"        "$SERVER" "x"
-show_value "api-key"       "${KEY:+${KEY:0:6}…(from compose.yaml)}"
-show_value "model"         qwen4
-show_value "max context"   "$PER_SLOT"
-[[ "${shift_mode:-}" == "1" ]] && exit 0
+print_settings
+[ "${MODE_SHOW:-}" = "1" ] && exit 0
 
-if [ -z "$KEY" ]; then
-  echo "warning: no --api-key found in compose.yaml; sending unauthenticated" >&2
-fi
+[ -n "$KEY" ] || echo "warning: no --api-key found; sending unauthenticated" >&2
 curl -sf -m 5 "${SERVER}/health" | grep -q '"ok"' || {
-  echo "server not reachable at ${SERVER} — is it running? (cd ${DIR} && docker compose up -d)" >&2
+  echo "server not reachable at ${SERVER} — is it running? (on omen: cd ~/models/qwen4 && docker compose up -d)" >&2
   exit 1
 }
+
+# --- Launch ----------------------------------------------------------------
+EXTRA_ENV=()
+[ -n "$COMPACT_WINDOW" ] && EXTRA_ENV+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$COMPACT_WINDOW")
+[ -n "$COMPACT_ON_ERROR" ] && EXTRA_ENV+=("CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1")
 
 exec env \
   ANTHROPIC_BASE_URL="$SERVER" \
@@ -53,4 +98,5 @@ exec env \
   ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
   CLAUDE_CODE_MAX_CONTEXT_TOKENS="$PER_SLOT" \
   API_TIMEOUT_MS=600000 \
-  claude "$@"
+  "${EXTRA_ENV[@]}" \
+  claude "${CLAUDE_ARGS[@]}"
