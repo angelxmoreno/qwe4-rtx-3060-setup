@@ -31,7 +31,7 @@ The API access is **key-protected** (added 2026-12-17 when it was opened to the 
 
 ### Using local models with Claude Code
 
-The server natively speaks the Anthropic Messages API (`/v1/messages`), so Claude Code can use it directly — no proxy:
+The server natively speaks the Anthropic Messages API (`/v1/messages`), so Claude Code can use it directly — no proxy. On this box use **`qwen-claude`** (in `~/models/qwen4`, symlinked on PATH): it derives the API key, context size (`-c` / `-np`) and server address **live from `compose.yaml`**, pre-checks `/health` and fails fast if the server is down. `qwen-claude --show` prints what it resolved; any other args pass through to `claude`. From another machine, the same script works via its `omen.local` address. Under the hood it is just environment variables:
 
 ```bash
 ANTHROPIC_BASE_URL=http://omen.local:8090 \

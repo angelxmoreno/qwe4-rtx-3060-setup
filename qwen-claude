@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Launch Claude Code against the local Qwen4 llama.cpp server.
+#
+#   qwen-claude              start Claude Code on the Qwen backend
+#   qwen-claude --show       print the resolved settings and exit
+#   qwen-claude <args>       any other args are passed to the claude CLI
+#
+# The API key, context size and slot count are DERIVED from
+# ~/models/qwen4/compose.yaml at launch — rotate the key or change
+# -c/-np there and this launcher follows automatically.
+set -euo pipefail
+
+DIR="${HOME}/models/qwen4"
+[ -f "${DIR}/compose.yaml" ] || { echo "compose.yaml not found in ${DIR}" >&2; exit 1; }
+
+# Server: loopback on the box itself, omen.local everywhere else.
+case "$(uname -n)" in
+  omen*) SERVER="${CLAUDE_SERVER:-http://127.0.0.1:8090}" ;;
+  *)     SERVER="${CLAUDE_SERVER:-http://omen.local:8090}"  ;;
+esac
+
+if [[ "${1:-}" == "--show" ]]; then shift_mode=1; fi
+
+KEY=$(grep -m1 -oP '(?<=--api-key )\S+' "${DIR}/compose.yaml" || true)
+CTX=$(grep -m1 -oP '(?<=-c )\d+' "${DIR}/compose.yaml")
+SLOTS=$(grep -m1 -oP '(?<=-np )\d+' "${DIR}/compose.yaml")
+PER_SLOT=$(( CTX / (SLOTS > 0 ? SLOTS : 1) ))
+
+show_value() { # $1=field $2=value
+  [[ "${shift_mode:-}" == "1" ]] || return 0
+  printf '%s: %s\n' "$1" "$2"
+}
+show_value "server"        "$SERVER" "x"
+show_value "api-key"       "${KEY:+${KEY:0:6}…(from compose.yaml)}"
+show_value "model"         qwen4
+show_value "max context"   "$PER_SLOT"
+[[ "${shift_mode:-}" == "1" ]] && exit 0
+
+if [ -z "$KEY" ]; then
+  echo "warning: no --api-key found in compose.yaml; sending unauthenticated" >&2
+fi
+curl -sf -m 5 "${SERVER}/health" | grep -q '"ok"' || {
+  echo "server not reachable at ${SERVER} — is it running? (cd ${DIR} && docker compose up -d)" >&2
+  exit 1
+}
+
+exec env \
+  ANTHROPIC_BASE_URL="$SERVER" \
+  ANTHROPIC_AUTH_TOKEN="$KEY" \
+  ANTHROPIC_MODEL=qwen4 \
+  ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4 \
+  ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4 \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS="$PER_SLOT" \
+  API_TIMEOUT_MS=600000 \
+  claude "$@"
