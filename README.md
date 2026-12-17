@@ -1,0 +1,173 @@
+# Qwen4-35B-A3B on llama.cpp — setup & teardown
+
+Local Qwen4-35B-A3B inference server (llama.cpp, Docker) with vision and MTP draft-model speculative decoding. Running here on the **omen** machine since 2026-12-17.
+
+**Full handoff plan:** [`qwen4-35b-llamacpp-setup-plan.md`](qwen4-35b-llamacpp-setup-plan.md) — every step, the exact commands, and the fallback settings that were ultimately not needed. This README is the distilled, current-state version.
+
+## What's where
+
+| Path | What it is |
+|---|---|
+| `~/models/qwen4/` | The model files (55 GB total), `compose.yaml`, `bench.py`, `SHA256SUMS`, `before.txt` (container-state snapshot taken at setup) |
+| `127.0.0.1:8090` | The OpenAI-compatible API (mapped to the container's 8080) |
+| `~/qwen-setup/` | This README + the handoff plan |
+
+Model: `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` build `IQ3_XXS` (main 15 GB) + ngram BF16 draft shard (39 GB, passed as an extra `--ple` shard) + mmproj vision encoder (861 MB). All SHA-256 verified at download.
+
+## Daily use
+
+```bash
+# start
+cd ~/models/qwen4 && docker compose up -d
+
+# stop (frees ~11 GB of VRAM)
+cd ~/models/qwen4 && docker compose down
+
+# health
+curl -s http://127.0.0.1:8090/health   # {"status":"ok"} — health needs no key
+```
+
+The API access is **key-protected** (added 2026-12-17 when it was opened to the LAN): every `/v1/*` request needs `Authorization: Bearer <key>`. The key is in `compose.yaml` (`--api-key`) — generate a new one with `openssl rand -hex 16` and run `docker compose up -d` after changing it.
+
+### Using local models with Claude Code
+
+The server natively speaks the Anthropic Messages API (`/v1/messages`), so Claude Code can use it directly — no proxy:
+
+```bash
+ANTHROPIC_BASE_URL=http://omen.local:8090 \
+ANTHROPIC_AUTH_TOKEN=<key from compose.yaml> \
+ANTHROPIC_MODEL=qwen4 \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 \
+API_TIMEOUT_MS=600000 \
+claude
+```
+
+Notes (from Claude Code's model-config docs, verified 2026-12-17):
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536` matches this server's `-c`. For unrecognized model IDs like `qwen4` it applies on its own; without it Claude Code assumes 1M tokens (the "isn't recognized" warning) and will build prompts larger than the server can hold. **Bump it if you change `-c` in compose.yaml** (the proven 131k/q4_0 config → 131072).
+- Keep the model name `qwen4` (truthful) rather than a `claude-*` alias: with a recognized alias this variable is *ignored* unless compaction is also disabled, and the alias would claim a context the server doesn't have.
+- All model slots can be pinned to the same server (`ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4`, `ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4`, …) so background and flash-tier calls land here too; `ANTHROPIC_SMALL_FAST_MODEL` is the deprecated name.
+- On unrecognized IDs Claude Code gates capability features by name-matching; `ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES` (values like `thinking,effort`) can re-enable them, but only set what the model actually supports.
+- If compaction feels too eager at 65k, `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` makes Claude Code compact only after the API actually rejects a too-long request (then you see a hard API error instead of graceful compaction).
+- `API_TIMEOUT_MS=600000` matters: a fresh 30k-token prompt takes ~30 s of context processing before the first token.
+
+**Access from any device on the home network** — `http://192.168.1.118:8090` (the WebUI lives at `/`; it asks for the API key on first use). From outside the network, use the SSH tunnel to localhost instead:
+
+```bash
+ssh -N -L 8090:127.0.0.1:8090 omen.local
+# then open http://127.0.0.1:8090
+```
+
+> **If you want it loopback-only again** (e.g. no longer trust the network): in `compose.yaml`, change the port mapping back to `"127.0.0.1:8090:8080"`, drop the `--api-key` line, and `docker compose up -d`.
+
+**After a reboot it does NOT come back on its own** (`restart: "no"` — a deliberate choice so the GPU isn't grabbed at boot; run `up -d` manually).
+
+### Quick API examples
+
+```bash
+# chat (reasoning arrives in message.reasoning_content, answer in message.content)
+curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":200}'
+
+# vision: send an image as {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,<b64>"}}
+```
+
+## Rebuilding from scratch (if the model files or container are gone)
+
+1. Check preconditions: ≥100 GB free on `/`, `127.0.0.1:8090` unbound, GPU idle, and the pinned image supported (`docker compose run --rm qwen4 --help | grep -E -- '--ple|--moe-cache-mib|draft-mtp'`).
+2. Recreate `~/models/qwen4/SHA256SUMS` and `download.sh` from the handoff plan (steps 2–3); download in `tmux new -s qwen4` so a drop doesn't kill it — `curl -C -` resumes, and an HTTP 416 on rerun just means the file is complete.
+3. Recreate `compose.yaml` and `bench.py` exactly as in the handoff plan (steps 4 and 7 — they're also still on disk in `~/models/qwen4/`).
+4. `docker compose pull && docker compose up -d`, wait for `{"status":"ok"}` (~20 s — model load is mmap-lazy).
+
+## Full teardown (deletes everything this setup created)
+
+```bash
+cd ~/models/qwen4 && docker compose down --rmi all
+rm -r ~/models/qwen4
+```
+
+Then remove the memory note (`~/.claude/projects/-home-amoreno-qwen-setup/memory/qwen4-server-on-omen.md`) and this directory if desired. **Ask the user before deleting files** — the rule in the handoff plan.
+
+## Benchmarked numbers (this machine, RTX 3060 12 GB / i5-12400F / 16 GB RAM)
+
+| Prompt | Prompt read | Generation |
+|---|---|---|
+| 59 tok | 107 tok/s | 69.4 tok/s |
+| 4,060 tok | 1,034 tok/s | 61.7 tok/s |
+| 32,060 tok | 1,031 tok/s | 61.5 tok/s |
+
+Benchmark: `python3 ~/models/qwen4/bench.py` (3 runs per size, medians). Re-run it after any flag change. Per-config results are kept in `~/models/qwen4/bench-results-*.txt`.
+
+### Context-size ladder (tested on this machine; VRAM measured after a full 32k-prompt pass)
+
+| Context | KV cache | VRAM | Generation (short / 4k / 32k prompts) | Verdict |
+|---|---|---|---|---|
+| 65,536 | q8_0 | 10.9 GB | 69.4 / 61.7 / 61.5 tok/s | **running default** — ~1.4 GB headroom |
+| 98,304 | q8_0 | 11.5 GB | 63.4 / 65.5 / 60.9 tok/s | works, ~0.8 GB headroom |
+| 131,072 | q8_0 | 11.9 GB | — | **do not use**: crash (CUDA OOM) on a 4k-prompt workload |
+| 131,072 | q4_0 | 11.5 GB | 66.4 / 65.3 / 62.0 tok/s | works, ~0.8 GB headroom |
+
+Generation speed is essentially flat across context sizes; VRAM is what binds. To switch, edit `-c` (and `-ctk/-ctv` if needed) in `~/models/qwen4/compose.yaml`, then `docker compose up -d` (the container is recreated, ~20 s load). Judge load success by `docker logs qwen4 | grep -c 'cudaMalloc failed'` = 0, not just by health.
+
+## Optimization levers (assessed 2026-12-17, none applied yet)
+
+We're on the diminishing-returns tail of what this 12 GB card can do — the biggest lever on every row is a bigger/faster GPU. Software levers, ranked:
+
+**Throughput (generation tok/s) — hardest:**
+1. Trade KV precision for expert cache: `-ctk q4_0 -ctv q4_0` plus raise `--moe-cache-mib` 1536 → ~2800 (frees ~1 GB from KV, keeps more hot experts GPU-resident, fewer RAM round-trips). Expected 5–15%. Needs full bench + vision spot-check + soak before adopting.
+2. Deeper speculation: `--spec-draft-n-max 2 → 3` (draft acceptance is already ~76%, so capped upside, ~5–10%).
+3. `-ub 4096 -b 4096`: bigger micro-batches; helps prompt read more than generation.
+4. IQ2_S quant build: frees ~5 GB → most experts GPU-resident, biggest single gain, but a real quality trade — fallback material, not default material.
+5. Hardware ceiling: 35B-A3B on 12 GB at IQ3 is expert-streaming-bound; the 3060's VRAM bandwidth caps this config.
+
+**Latency (TTFT / per-turn overhead):**
+1. Prefix caching is already active — repeated Claude Code prefixes are nearly free (`cache_read_input_tokens` in responses); across-turn latency is mostly the new suffix.
+2. The `--mmproj` line silently disables `--cache-reuse 256` (multimodal doesn't support it). Removing vision re-enables it and slightly trims TTFT — costs image input.
+3. `--load-mode none`: the loader warns CPU-tensor overrides work better without mmap — quick 2-min test.
+4. CPU-side streaming is RAM-bandwidth-bound (DDR4-3200, 6 cores) — hardware, not tunable.
+
+**Context size:**
+- Proven max is 131,072 @ q4_0 KV (see ladder above). Beyond that, the exchange rate is `--moe-cache-mib` ↓ for `-c` ↑ — roughly ~10 tok/s of generation per extra 1,000 tokens of context at current ratios.
+- `--image-max-tokens` stays capped at 2116 by default; images spike compute buffers, so wide-context configs have the least room to absorb full-resolution images.
+
+**If running an experiment:** change one flag at a time, save results to `bench-results-<name>.txt`, require zero `cudaMalloc failed` in load logs, and verify vision still works before calling it a win.
+
+**Hardware ceiling note:** the single biggest lever on every row above is a bigger/faster GPU; this box's 12 GB card is what forces the expert-streaming design in the first place. Listed for record only — the build rule was "no purchases."
+
+### Hardware improvement ladder (estimated effects for THIS model + workload)
+
+| Upgrade | What it unlocks | Expected effect |
+|---|---|---|
+| **Bigger GPU VRAM (e.g. 16 GB class: 4060 Ti 16 GB / 5060 Ti 16 GB)** | Whole 15 GB IQ3 model resident; all hot experts cached on GPU; 131k @ **q8_0** KV without crashing; can raise `-np` for 2 concurrent slots | ~1.3–1.6× throughput; removes the whole expert-streaming dance; crash margin gone |
+| **24+ GB GPU (3090 used / 4090 / 5090)** | Everything resident at IQ3, headroom for IQ3_XXS→higher quant (better quality at same speed), MoE cache maxed, huge context | ~2×+ throughput, best quality-per-second tier |
+| **Second GPU (any size, multi-GPU tensor split)** | llama.cpp splits layers across cards — +N GB of pooled VRAM for weights/KV/MoE | ~20–50% depending on card size; more cabling/heat, still works over CPU PCIe lanes on this board |
+| **System RAM 16 → 32 GB** | Swap gone entirely (today ~2 GB sits in swap even before the server starts); expert streaming never page-faults | Small if no swap churn (~0–10%); mainly removes the tail-latency spikes |
+| **Faster system RAM (DDR4-3200 → 3600+, or DDR4→DDR5 platform)** | CPU-side expert streaming is RAM-bandwidth-bound (~25 GB/s dual-channel now) | ~0–10% throughput; second-order effect only, never worth it alone |
+| **Gigabit Ethernet (currently WiFi)** | LAN clients (e.g. Claude Code from another machine) upload big prompts at wire speed | Server inference unchanged; only cuts client-side upload of multi-MB prompts to ~instant |
+| **NVMe upgrade** | Model is already on the fastest local disk; load is mmap-lazy (~20 s) | Load time only — nothing at steady state |
+
+Ranked by real-world impact: GPU VRAM class → second GPU → RAM amount → everything else. Note what does **not** help: CPU upgrade (inference isn't CPU-bound here; `-t 6` barely works), disk speed, PSU/cooling beyond stability.
+
+## Observations & gotchas
+
+- **Draft acceptance is good** (~76% accepted on casual chat), which is what keeps generation at 61–69 tok/s. Don't remove `--spec-type draft-mtp` casually.
+- **GPU fit:** ~10.8/12 GB VRAM at `-c 65536` with `--moe-cache-mib 1536`. Headroom is thin; if you raise context or add a second user slot (`-np`), expect OOM — the fallbacks are in handoff-plan step 8 (q4_0 KV cache → bigger MoE CPU offload → IQ2_S build).
+- **Swap churn is expected and benign here:** avg 66 KiB/s swap-out, zero in most samples; ~2 GB of swap was already in use before this setup. Don't panic about `si` showing non-zero — judge by sustained swap-*out* and by the benchmark, not `si` alone.
+- **Model load takes ~20 s** because everything is mmap'd lazily — first request after start may stall briefly while pages fault in.
+- **`--cache-reuse 256` is silently disabled** (multimodal doesn't support it) and `--cache-idle-slots` is disabled (needs `--cache-ram`). Harmless, but don't expect KV-reuse savings.
+- **Ollama loses the GPU while this runs** (`ollama serve` is a native process here). ComfyUI would be the same. `docker compose down` returns first-come-first-served access.
+- **The pinned image:** `ghcr.io/ggml-org/llama.cpp@sha256:025ec789…` (server-cuda13 build). The CUDA 12 fallback digest is baked into the plan at step 4 if the driver can't run CUDA 13.
+- **No `--agent` / `--tools` flags, ever** — they'd expose file access over the API.
+- Small quirks, no action needed: the handoff plan says `nvcc` is missing — it isn't (CUDA 12.9 is installed); the real download is ~55 GB, not 57 GB, of which the draft shard alone is 39 GB.
+
+## Porting to a new machine (what's machine-specific)
+
+1. **Preconditions:** NVIDIA GPU with `nvidia-smi` working, Docker with `gpus: all` access *without sudo*, ~60 GB disk under `$HOME`, port 8090 free. No `cmake`/`nvcc` needed — everything runs in Docker.
+2. **Set `container_name`, port mapping, and `-t` (threads = physical CPU cores)** to the new host. `-c 65536` and `-np 1` match the API contract above.
+3. **VRAM budget scales the flags:** on 12 GB the defaults (`-ngl all -ncmoe 30 --moe-cache-mib 1536 --moe-cache-cpu-share 0`) worked; on a larger GPU you can raise `--moe-cache-mib` or `-c`; on ≤8 GB go straight to the IQ2_S build + q4_0 KV cache and expect roughly half the speed.
+4. **Driver/CUDA:** if the CUDA 13 image fails at startup with a driver error, swap in the CUDA 12 digest from handoff-plan step 4.
+5. **Re-download and re-verify:** copy `SHA256SUMS` and checksum-verify before first start — never skip it.
+6. **Benchmark before claiming done,** and record neighbors first (`docker ps > before.txt`) so you can prove nothing else broke.
+
+## Done criteria (from the handoff plan)
+
+Quality checks pass in step 6, speeds measured at all three prompt sizes, other containers unaffected. If tuned and still under ~50 tok/s, report the real number and stop rather than keep tweaking.
