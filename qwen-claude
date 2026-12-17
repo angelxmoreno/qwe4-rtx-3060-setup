@@ -10,7 +10,7 @@
 # locally, or over SSH from any other machine. Env overrides:
 #
 #   CLAUDE_SERVER=http://omen.local:8090   where the server is
-#   OVEN_SSH_HOST=omen.local               host used to fetch compose.yaml remotely
+#   QWEN_SSH_HOST=omen.local               host used to fetch compose.yaml remotely
 #
 # Optional knobs (unset by default; pass-through so plain env vars also work):
 #   CLAUDE_CODE_AUTO_COMPACT_WINDOW            (same as --compact-window)
