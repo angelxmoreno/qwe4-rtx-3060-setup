@@ -87,6 +87,27 @@ curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/
 
 **Names to search for:** "MoE expert offloading" (llama.cpp: `--cpu-moe` / `--n-cpu-moe`), "expert caching/prefetching" (e.g. the Mixtral offloading paper, MoE-Infinity, Fiddler), "CPU-GPU hybrid inference" (e.g. ktransformers), and "tensor override" (`-ot`).
 
+### Which models this works for
+
+The trick works when most of a model's weights sit idle on any given token and the rest are small enough to live in VRAM.
+
+**Must have**
+1. **A sparse MoE architecture.** The share of weights used per token must be small (here 8 of 256 experts, ~3B of 35B active). A dense model reads every weight on every token, so offloading any of it just makes every token wait on RAM.
+2. **Experts that dominate the file.** The always-on parts (attention, shared layers, norms) plus KV cache and compute buffers must fit in VRAM with room to spare.
+3. **Per-tensor placement in the runtime.** llama.cpp provides `--n-cpu-moe` and `-ot`; this build also has `--moe-cache-mib` (the GPU expert cache). Without a cache it still works, but slower.
+4. **Enough system RAM for the offloaded experts**, plus OS overhead.
+
+**Strongly helps**
+5. **Skewed expert usage**, so a small GPU cache gets a high hit rate. Near-uniform routing makes the cache much less useful.
+6. **Few active experts per token**, which keeps the per-token transfer from RAM small. RAM-to-GPU bandwidth sets your speed.
+7. **A small KV cache:** hybrid or linear-attention layers, few KV heads, KV quantization. This is what allowed 163,840 tokens here.
+8. **A draft or MTP head** for speculative decoding, which hides the RAM latency.
+9. **A tolerable quantization** (~3 bits per weight here).
+
+**Poor fits:** dense models (Bonsai 2.5 27B had no sparsity to exploit and a heavier KV cache); MoEs with a large active-parameter count (little saving over dense); MoEs with many full-attention layers or many KV heads (KV eats the VRAM).
+
+**Rule of thumb:** active parameters ≲ 10% of total, and non-expert weights + KV + buffers must fit in VRAM. Speed is then roughly bounded by RAM-to-GPU bandwidth times the expert-cache miss rate.
+
 ## Rebuilding from scratch (if the model files or container are gone)
 
 1. Check preconditions: ≥100 GB free on `/`, `127.0.0.1:8090` unbound, GPU idle, and the pinned image supported (`docker compose run --rm qwen4 --help | grep -E -- '--ple|--moe-cache-mib|draft-mtp'`).
