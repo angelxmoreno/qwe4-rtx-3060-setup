@@ -2,6 +2,8 @@
 
 Local Qwen4-35B-A3B inference server (llama.cpp, Docker) with vision and MTP draft-model speculative decoding. Running here on the **omen** machine since 2026-12-17.
 
+**In a nutshell:** a 35B-parameter model on a 12 GB RTX 3060 works because of **MoE expert offloading with GPU expert caching** — see [How it fits on a 12 GB GPU](#how-it-fits-on-a-12-gb-gpu).
+
 **Full handoff plan:** [`qwen4-35b-llamacpp-setup-plan.md`](qwen4-35b-llamacpp-setup-plan.md) — every step, the exact commands, and the fallback settings that were ultimately not needed. This README is the distilled, current-state version.
 
 ## What's where
@@ -70,6 +72,20 @@ curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/
 
 # vision: send an image as {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,<b64>"}}
 ```
+
+## How it fits on a 12 GB GPU
+
+**In a nutshell: MoE expert offloading with GPU expert caching.** The model file is 15 GB and the card has 12 GB, yet it runs at 45–66 tok/s with a 163,840-token context. The pieces, each tied to a flag in `compose.yaml`:
+
+1. **The model is sparse.** Qwen4-35B-A3B is a Mixture-of-Experts model: 35B parameters in total, but each token routes through only 8 of 256 experts (~3B parameters). Most of the file is expert weights that sit idle for any given token, so the GPU doesn't need all of it.
+2. **Experts live in system RAM; hot ones are cached on the GPU.** `-ngl all -ncmoe 30` puts every layer on the GPU except the expert tensors of 30 layers, which stay in RAM (`--n-cpu-moe`). `--moe-cache-mib 1024` reserves a small GPU-side cache for frequently used experts, so most tokens avoid a trip to RAM. `-lm mmap` loads lazily; `--moe-cache-cpu-share 0` leaves the cache entirely on the GPU.
+3. **The big embedding table stays off the GPU.** `-ot per_layer_token_embd=CPU` (tensor override) keeps the large per-layer token embedding table in RAM. It is only a lookup, so it costs no speed. The 39 GB ngram `--ple` file is the same idea and never touches VRAM.
+4. **Speculative decoding hides the RAM latency.** `--spec-type draft-mtp --spec-draft-n-max 2` drafts a few tokens ahead and verifies them in one pass, so several tokens share one trip through the slow expert path. Acceptance is ~60–76%, which keeps generation from collapsing.
+5. **The hybrid architecture keeps the KV cache tiny.** Only ~10 of 41 blocks use full attention, each with 2 KV heads. With `-ctk q4_0 -ctv q4_0` that is ~5.6 KB per token, so 163,840 tokens cost ~0.9 GB. This is what made the long-context tune possible (a denser model like Bonsai 2.5 27B has a much heavier KV cache; see below).
+
+**Limits:** VRAM sits at ~11.5–11.7 of 12 GB, so context, KV precision and `--moe-cache-mib` trade against each other (see the context ladder). Generation speed is bounded by system RAM bandwidth (DDR4-3200) and the 3060's own bandwidth, not compute.
+
+**Names to search for:** "MoE expert offloading" (llama.cpp: `--cpu-moe` / `--n-cpu-moe`), "expert caching/prefetching" (e.g. the Mixtral offloading paper, MoE-Infinity, Fiddler), "CPU-GPU hybrid inference" (e.g. ktransformers), and "tensor override" (`-ot`).
 
 ## Rebuilding from scratch (if the model files or container are gone)
 
