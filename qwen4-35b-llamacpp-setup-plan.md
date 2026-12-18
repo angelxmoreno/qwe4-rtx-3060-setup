@@ -73,9 +73,9 @@ services:
       -m /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
       --ple /models/Qwen4-35B-A3B-ngram-BF16.gguf
       --mmproj /models/mmproj-Qwen4-35B-A3B-BF16.gguf
-      -c 65536 -np 1 -t 6 -cram 0
-      -ngl all -ncmoe 30 --moe-cache-mib 1536 --moe-cache-cpu-share 0
-      -fa on -ctk q8_0 -ctv q8_0
+      -c 163840 -np 1 -t 6 -cram 0
+      -ngl all -ncmoe 30 --moe-cache-mib 1024 --moe-cache-cpu-share 0
+      -fa on -ctk q4_0 -ctv q4_0
       -ot per_layer_token_embd=CPU -lm mmap -lzm on
       -b 2048 -ub 2048 --cache-reuse 256
       --spec-type draft-mtp --spec-draft-n-max 2

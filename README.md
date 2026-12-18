@@ -37,17 +37,17 @@ The server natively speaks the Anthropic Messages API (`/v1/messages`), so Claud
 ANTHROPIC_BASE_URL=http://omen.local:8090 \
 ANTHROPIC_AUTH_TOKEN=<key from compose.yaml> \
 ANTHROPIC_MODEL=qwen4 \
-CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=163840 \
 API_TIMEOUT_MS=600000 \
 claude
 ```
 
 Notes (from Claude Code's model-config docs, verified 2026-12-17):
-- `CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536` matches this server's `-c`. For unrecognized model IDs like `qwen4` it applies on its own; without it Claude Code assumes 1M tokens (the "isn't recognized" warning) and will build prompts larger than the server can hold. **Bump it if you change `-c` in compose.yaml** (the proven 131k/q4_0 config → 131072).
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS=163840` matches this server's `-c`. For unrecognized model IDs like `qwen4` it applies on its own; without it Claude Code assumes 1M tokens (the "isn't recognized" warning) and will build prompts larger than the server can hold. **Bump it if you change `-c` in compose.yaml** (`qwen-claude` does this automatically).
 - Keep the model name `qwen4` (truthful) rather than a `claude-*` alias: with a recognized alias this variable is *ignored* unless compaction is also disabled, and the alias would claim a context the server doesn't have.
 - All model slots can be pinned to the same server (`ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4`, `ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4`, …) so background and flash-tier calls land here too; `ANTHROPIC_SMALL_FAST_MODEL` is the deprecated name.
 - On unrecognized IDs Claude Code gates capability features by name-matching; `ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES` (values like `thinking,effort`) can re-enable them, but only set what the model actually supports.
-- If compaction feels too eager at 65k, `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` makes Claude Code compact only after the API actually rejects a too-long request (then you see a hard API error instead of graceful compaction).
+- If compaction feels too eager, `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` makes Claude Code compact only after the API actually rejects a too-long request (then you see a hard API error instead of graceful compaction).
 - `API_TIMEOUT_MS=600000` matters: a fresh 30k-token prompt takes ~30 s of context processing before the first token.
 
 **Access from any device on the home network** — `http://192.168.1.118:8090` (the WebUI lives at `/`; it asks for the API key on first use). From outside the network, use the SSH tunnel to localhost instead:
@@ -101,14 +101,16 @@ Benchmark: `python3 ~/models/qwen4/bench.py` (3 runs per size, medians). Re-run 
 
 | Context | KV cache | VRAM | Generation (short / 4k / 32k prompts) | Verdict |
 |---|---|---|---|---|
-| 65,536 | q8_0 | 10.9 GB | 69.4 / 61.7 / 61.5 tok/s | **running default** — ~1.4 GB headroom |
+| 65,536 | q8_0 | 10.9 GB | 69.4 / 61.7 / 61.5 tok/s | works, ~1.4 GB headroom (previous default) |
 | 98,304 | q8_0 | 11.5 GB | 63.4 / 65.5 / 60.9 tok/s | works, ~0.8 GB headroom |
 | 131,072 | q8_0 | 11.9 GB | — | **do not use**: crash (CUDA OOM) on a 4k-prompt workload |
 | 131,072 | q4_0 | 11.5 GB | 66.4 / 65.3 / 62.0 tok/s | works, ~0.8 GB headroom |
+| 163,840 | q4_0, `--moe-cache-mib 1536` | — | — | **do not use**: starts, then CUDA OOM on the first decode |
+| 163,840 | q4_0, `--moe-cache-mib 1024` | 11.7 GB | 140k prompt: 905 tok/s read, ~45 tok/s write; 163k prompt: 971 / ~52 | **running default** (2026-12-18) — ~0.6 GB headroom, tested at a 163,036-token prompt |
 
-Generation speed is essentially flat across context sizes; VRAM is what binds. To switch, edit `-c` (and `-ctk/-ctv` if needed) in `~/models/qwen4/compose.yaml`, then `docker compose up -d` (the container is recreated, ~20 s load). Judge load success by `docker logs qwen4 | grep -c 'cudaMalloc failed'` = 0, not just by health.
+Generation speed is nearly flat across context sizes up to 32k (it drops to ~45–52 tok/s with 140k+ prompts); VRAM is what binds. To switch, edit `-c` (and `-ctk/-ctv` if needed) in `~/models/qwen4/compose.yaml`, then `docker compose up -d` (the container is recreated, ~20 s load). Judge load success by `docker logs qwen4 | grep -c 'cudaMalloc failed'` = 0, not just by health.
 
-## Optimization levers (assessed 2026-12-17, none applied yet)
+## Optimization levers (assessed 2026-12-17; the q4_0 KV + 163,840 context change is now applied)
 
 We're on the diminishing-returns tail of what this 12 GB card can do — the biggest lever on every row is a bigger/faster GPU. Software levers, ranked:
 
@@ -126,7 +128,7 @@ We're on the diminishing-returns tail of what this 12 GB card can do — the big
 4. CPU-side streaming is RAM-bandwidth-bound (DDR4-3200, 6 cores) — hardware, not tunable.
 
 **Context size:**
-- Proven max is 131,072 @ q4_0 KV (see ladder above). Beyond that, the exchange rate is `--moe-cache-mib` ↓ for `-c` ↑ — roughly ~10 tok/s of generation per extra 1,000 tokens of context at current ratios.
+- Proven max is 163,840 @ q4_0 KV with `--moe-cache-mib 1024` (see ladder above); do not go higher on 12 GB. Beyond that, the exchange rate is `--moe-cache-mib` ↓ for `-c` ↑ — roughly ~10 tok/s of generation per extra 1,000 tokens of context at current ratios.
 - `--image-max-tokens` stays capped at 2116 by default; images spike compute buffers, so wide-context configs have the least room to absorb full-resolution images.
 
 **If running an experiment:** change one flag at a time, save results to `bench-results-<name>.txt`, require zero `cudaMalloc failed` in load logs, and verify vision still works before calling it a win.
@@ -150,7 +152,7 @@ Ranked by real-world impact: GPU VRAM class → second GPU → RAM amount → ev
 ## Observations & gotchas
 
 - **Draft acceptance is good** (~76% accepted on casual chat), which is what keeps generation at 61–69 tok/s. Don't remove `--spec-type draft-mtp` casually.
-- **GPU fit:** ~10.8/12 GB VRAM at `-c 65536` with `--moe-cache-mib 1536`. Headroom is thin; if you raise context or add a second user slot (`-np`), expect OOM — the fallbacks are in handoff-plan step 8 (q4_0 KV cache → bigger MoE CPU offload → IQ2_S build).
+- **GPU fit:** ~11.7/12 GB VRAM at `-c 163840` with q4_0 KV and `--moe-cache-mib 1024`. Headroom is ~0.6 GB; if you raise context or add a second user slot (`-np`), expect OOM — the fallbacks are in handoff-plan step 8 (q4_0 KV cache → bigger MoE CPU offload → IQ2_S build).
 - **Swap churn is expected and benign here:** avg 66 KiB/s swap-out, zero in most samples; ~2 GB of swap was already in use before this setup. Don't panic about `si` showing non-zero — judge by sustained swap-*out* and by the benchmark, not `si` alone.
 - **Model load takes ~20 s** because everything is mmap'd lazily — first request after start may stall briefly while pages fault in.
 - **`--cache-reuse 256` is silently disabled** (multimodal doesn't support it) and `--cache-idle-slots` is disabled (needs `--cache-ram`). Harmless, but don't expect KV-reuse savings.
@@ -162,8 +164,8 @@ Ranked by real-world impact: GPU VRAM class → second GPU → RAM amount → ev
 ## Porting to a new machine (what's machine-specific)
 
 1. **Preconditions:** NVIDIA GPU with `nvidia-smi` working, Docker with `gpus: all` access *without sudo*, ~60 GB disk under `$HOME`, port 8090 free. No `cmake`/`nvcc` needed — everything runs in Docker.
-2. **Set `container_name`, port mapping, and `-t` (threads = physical CPU cores)** to the new host. `-c 65536` and `-np 1` match the API contract above.
-3. **VRAM budget scales the flags:** on 12 GB the defaults (`-ngl all -ncmoe 30 --moe-cache-mib 1536 --moe-cache-cpu-share 0`) worked; on a larger GPU you can raise `--moe-cache-mib` or `-c`; on ≤8 GB go straight to the IQ2_S build + q4_0 KV cache and expect roughly half the speed.
+2. **Set `container_name`, port mapping, and `-t` (threads = physical CPU cores)** to the new host. `-c 163840` and `-np 1` match the current config (`qwen-claude` reads them from compose.yaml).
+3. **VRAM budget scales the flags:** on 12 GB the defaults (`-ngl all -ncmoe 30 --moe-cache-mib 1024 --moe-cache-cpu-share 0`, q4_0 KV) worked; on a larger GPU you can raise `--moe-cache-mib` or `-c`; on ≤8 GB go straight to the IQ2_S build + q4_0 KV cache and expect roughly half the speed.
 4. **Driver/CUDA:** if the CUDA 13 image fails at startup with a driver error, swap in the CUDA 12 digest from handoff-plan step 4.
 5. **Re-download and re-verify:** copy `SHA256SUMS` and checksum-verify before first start — never skip it.
 6. **Benchmark before claiming done,** and record neighbors first (`docker ps > before.txt`) so you can prove nothing else broke.
