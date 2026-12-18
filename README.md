@@ -83,7 +83,7 @@ curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/
 4. **Speculative decoding hides the RAM latency.** `--spec-type draft-mtp --spec-draft-n-max 2` drafts a few tokens ahead and verifies them in one pass, so several tokens share one trip through the slow expert path. Acceptance is ~60–76%, which keeps generation from collapsing.
 5. **The hybrid architecture keeps the KV cache tiny.** Only ~10 of 41 blocks use full attention, each with 2 KV heads. With `-ctk q4_0 -ctv q4_0` that is ~5.6 KB per token, so 163,840 tokens cost ~0.9 GB. This is what made the long-context tune possible (a denser model like Bonsai 2.5 27B has a much heavier KV cache; see below).
 
-**Limits:** VRAM sits at ~11.5–11.7 of 12 GB, so context, KV precision and `--moe-cache-mib` trade against each other (see the context ladder). Generation speed is bounded by system RAM bandwidth (DDR4-3200) and the 3060's own bandwidth, not compute.
+**Limits:** VRAM sits at ~11.5–11.7 of 12 GB, so context, KV precision and `--moe-cache-mib` trade against each other (see the context ladder). Generation speed is bounded by system RAM bandwidth (DDR4, running at 3467 MT/s, see the RAM note below) and the 3060's own bandwidth, not compute.
 
 **Names to search for:** "MoE expert offloading" (llama.cpp: `--cpu-moe` / `--n-cpu-moe`), "expert caching/prefetching" (e.g. the Mixtral offloading paper, MoE-Infinity, Fiddler), "CPU-GPU hybrid inference" (e.g. ktransformers), and "tensor override" (`-ot`).
 
@@ -124,7 +124,7 @@ rm -r ~/models/qwen4
 
 Then remove the memory note (`~/.claude/projects/-home-amoreno-qwen-setup/memory/qwen4-server-on-omen.md`) and this directory if desired. **Ask the user before deleting files** — the rule in the handoff plan.
 
-## Benchmarked numbers (this machine, RTX 3060 12 GB / i5-12400F / 16 GB RAM)
+## Benchmarked numbers (this machine, RTX 3060 12 GB / i5-12400F / 32 GB RAM since 2026-12-18; the benchmark tables below predate the upgrade except where noted)
 
 | Prompt | Prompt read | Generation |
 |---|---|---|
@@ -162,7 +162,7 @@ We're on the diminishing-returns tail of what this 12 GB card can do — the big
 1. Prefix caching is already active — repeated Claude Code prefixes are nearly free (`cache_read_input_tokens` in responses); across-turn latency is mostly the new suffix.
 2. The `--mmproj` line silently disables `--cache-reuse 256` (multimodal doesn't support it). Removing vision re-enables it and slightly trims TTFT — costs image input.
 3. `--load-mode none`: the loader warns CPU-tensor overrides work better without mmap — quick 2-min test.
-4. CPU-side streaming is RAM-bandwidth-bound (DDR4-3200, 6 cores) — hardware, not tunable.
+4. CPU-side streaming is RAM-bandwidth-bound (DDR4 at ~3467 MT/s, 6 cores) — hardware, not tunable.
 
 **Context size:**
 - Proven max is 163,840 @ q4_0 KV with `--moe-cache-mib 1024` (see ladder above); do not go higher on 12 GB. Beyond that, the exchange rate is `--moe-cache-mib` ↓ for `-c` ↑ — roughly ~10 tok/s of generation per extra 1,000 tokens of context at current ratios.
@@ -179,7 +179,7 @@ We're on the diminishing-returns tail of what this 12 GB card can do — the big
 | **Bigger GPU VRAM (e.g. 16 GB class: 4060 Ti 16 GB / 5060 Ti 16 GB)** | Whole 15 GB IQ3 model resident; all hot experts cached on GPU; 131k @ **q8_0** KV without crashing; can raise `-np` for 2 concurrent slots | ~1.3–1.6× throughput; removes the whole expert-streaming dance; crash margin gone |
 | **24+ GB GPU (3090 used / 4090 / 5090)** | Everything resident at IQ3, headroom for IQ3_XXS→higher quant (better quality at same speed), MoE cache maxed, huge context | ~2×+ throughput, best quality-per-second tier |
 | **Second GPU (any size, multi-GPU tensor split)** | llama.cpp splits layers across cards — +N GB of pooled VRAM for weights/KV/MoE | ~20–50% depending on card size; more cabling/heat, still works over CPU PCIe lanes on this board |
-| **System RAM 16 → 32 GB** | Swap gone entirely (today ~2 GB sits in swap even before the server starts); expert streaming never page-faults | Small if no swap churn (~0–10%); mainly removes the tail-latency spikes |
+| **System RAM 16 → 32 GB** (done 2026-12-18) | Swap gone entirely (today ~2 GB sits in swap even before the server starts); expert streaming never page-faults | Small if no swap churn (~0–10%); mainly removes the tail-latency spikes |
 | **Faster system RAM (DDR4-3200 → 3600+, or DDR4→DDR5 platform)** | CPU-side expert streaming is RAM-bandwidth-bound (~25 GB/s dual-channel now) | ~0–10% throughput; second-order effect only, never worth it alone |
 | **Gigabit Ethernet (currently WiFi)** | LAN clients (e.g. Claude Code from another machine) upload big prompts at wire speed | Server inference unchanged; only cuts client-side upload of multi-MB prompts to ~instant |
 | **NVMe upgrade** | Model is already on the fastest local disk; load is mmap-lazy (~20 s) | Load time only — nothing at steady state |
@@ -201,11 +201,17 @@ Setup tested: `Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf` (7.9 GB) + `mmproj-Q8_0` (0
 
 Why it loses: it is a dense model (all ~24B parameters read per token) against Qwen4's ~3B active, and its KV cache per token is much heavier, so the smaller weights (7.9 GB) don't buy more context. Quality was not evaluated here; Bonsai's published agentic numbers (SWE-bench Verified 75.6, tool calling 77.2) are vendor-reported. Bonsai's faster `PTQ1_0` format needs PrismML's llama.cpp fork and was not tried; it could close some of the speed gap. Worth revisiting on a ≥ 24 GB GPU. Raw numbers: `~/models/bonsai/bench-results-bonsai25-q2_0-mtp-65k.txt`.
 
+## RAM upgrade (2026-12-18): 16 → 32 GB
+
+Two 8 GB DDR4 sticks (rated 2400 MT/s base, ran at ~3000 in another machine) were added to the two empty slots (DIMM 2 and 4) of the HP Omen 40L, next to the existing 2×8 GB (rated 3200). The board (max 64 GB) applied its 3467 MT/s setting to **all four** sticks, which is above every stick's rating, so run a memory test (e.g. MemTest86) and drop the speed to 3200 or 3000 in the BIOS if you see crashes or errors. Stability has not yet been verified.
+
+Effect on Qwen4: free RAM went from ~11 to ~26 GiB and swap stopped being used. A 32k-prompt benchmark showed 985 → 1042 tok/s reading and 49.8 → 54.2 tok/s writing, but that is one run each and within run-to-run noise (identical 2k runs varied 47–55 tok/s), so treat it as "no slowdown, maybe a small gain". The main benefit is capacity: ~30 GB models such as Qwen3-Next-80B-A3B (80B total / 3B active) can now be tried with expert offloading.
+
 ## Observations & gotchas
 
 - **Draft acceptance is good** (~76% accepted on casual chat), which is what keeps generation at 61–69 tok/s. Don't remove `--spec-type draft-mtp` casually.
 - **GPU fit:** ~11.7/12 GB VRAM at `-c 163840` with q4_0 KV and `--moe-cache-mib 1024`. Headroom is ~0.6 GB; if you raise context or add a second user slot (`-np`), expect OOM — the fallbacks are in handoff-plan step 8 (q4_0 KV cache → bigger MoE CPU offload → IQ2_S build).
-- **Swap churn is expected and benign here:** avg 66 KiB/s swap-out, zero in most samples; ~2 GB of swap was already in use before this setup. Don't panic about `si` showing non-zero — judge by sustained swap-*out* and by the benchmark, not `si` alone.
+- **Swap churn (measured before the 2026-12-18 RAM upgrade; swap should now be idle):** avg 66 KiB/s swap-out, zero in most samples; ~2 GB of swap was already in use before this setup. Don't panic about `si` showing non-zero — judge by sustained swap-*out* and by the benchmark, not `si` alone.
 - **Model load takes ~20 s** because everything is mmap'd lazily — first request after start may stall briefly while pages fault in.
 - **`--cache-reuse 256` is silently disabled** (multimodal doesn't support it) and `--cache-idle-slots` is disabled (needs `--cache-ram`). Harmless, but don't expect KV-reuse savings.
 - **Ollama loses the GPU while this runs** (`ollama serve` is a native process here). ComfyUI would be the same. `docker compose down` returns first-come-first-served access.
