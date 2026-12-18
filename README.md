@@ -149,6 +149,21 @@ We're on the diminishing-returns tail of what this 12 GB card can do — the big
 
 Ranked by real-world impact: GPU VRAM class → second GPU → RAM amount → everything else. Note what does **not** help: CPU upgrade (inference isn't CPU-bound here; `-t 6` barely works), disk speed, PSU/cooling beyond stability.
 
+## Alternative model evaluated: Ternary Bonsai 2.5 27B (2026-12-18) — not adopted
+
+PrismML's Ternary Bonsai 2.5 27B (Qwen3.8-27B compressed to 1.76-bit ternary, dense, 262K native context, Apache 2.0, MTP head included) was tested as a possible replacement. Result: **worse than Qwen4 on this 12 GB card on both speed and context.**
+
+Setup tested: `Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf` (7.9 GB) + `mmproj-Q8_0` (0.6 GB) from `prism-ml/Ternary-Bonsai-2.5-27B-GGUF`, on the same pinned image (build 13409, which already supports the `Q2_0` type; needs ≥ b11556). Flags: `-ngl all -fa on -ctk q4_0 -ctv q4_0 -ub 2048 --spec-type draft-mtp --spec-draft-n-max 3 -np 1`. Files live in `~/models/bonsai/` (own `compose.yaml`, same port 8090, so stop Qwen4 first).
+
+| | Qwen4 (running default) | Bonsai 2.5 27B (Q2_0-mtp) |
+|---|---|---|
+| Largest context that loads | 163,840 | 65,536 works; 131,072 fails (CUDA OOM loading the mmproj) |
+| VRAM at that context | ~11.7 GB | ~10.9 GB (at 65,536) |
+| Generation, short / 32k / 62k prompt | ~60 / ~62 / — tok/s | 41 / 35 / 27 tok/s |
+| Prompt reading | ~900–1000 tok/s | 442–525 tok/s |
+
+Why it loses: it is a dense model (all ~24B parameters read per token) against Qwen4's ~3B active, and its KV cache per token is much heavier, so the smaller weights (7.9 GB) don't buy more context. Quality was not evaluated here; Bonsai's published agentic numbers (SWE-bench Verified 75.6, tool calling 77.2) are vendor-reported. Bonsai's faster `PTQ1_0` format needs PrismML's llama.cpp fork and was not tried; it could close some of the speed gap. Worth revisiting on a ≥ 24 GB GPU. Raw numbers: `~/models/bonsai/bench-results-bonsai25-q2_0-mtp-65k.txt`.
+
 ## Observations & gotchas
 
 - **Draft acceptance is good** (~76% accepted on casual chat), which is what keeps generation at 61–69 tok/s. Don't remove `--spec-type draft-mtp` casually.
