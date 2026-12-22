@@ -219,6 +219,32 @@ Effect on Qwen4: free RAM went from ~11 to ~26 GiB and swap stopped being used. 
 - **No `--agent` / `--tools` flags, ever** — they'd expose file access over the API.
 - Small quirks, no action needed: the handoff plan says `nvcc` is missing — it isn't (CUDA 12.9 is installed); the real download is ~55 GB, not 57 GB, of which the draft shard alone is 39 GB.
 
+## Alternative model: Patriot Nemotron Cascade-3 30B-A3B IQ4_NL (2026-12-22), the long-context option
+
+NVIDIA's Nemotron-Labs-Cascade-3 (31.6B total / ~3B active, hybrid Mamba-2 + 128-expert MoE + only 6 attention layers) as PatriotOSS's `IQ4_NL` GGUF (18.9 GB, 17.6 GiB, OpenMDW-1.1). It meets every expert-offloading criterion above and **runs on our pinned image (build 13409) despite the card asking for >= b13468**. Files and compose live in `~/models/cascade3/` (same port 8090, so stop Qwen4 first). No vision (no mmproj), no draft model.
+
+Flags (running default since 2026-12-22): `-c 262144 -np 1 -t 6 -cram 0 -ngl all -ncmoe 99 --moe-cache-mib 6144 --moe-cache-cpu-share 1.0 -fa on -lm mmap -b 2048 -ub 2048 --jinja`, FP16 KV (no `-ctk/-ctv`; the card advises against quantizing it). Only 6 attention layers, so KV is ~6 KiB/token at FP16 (1.5 GiB at 262k).
+
+**Gotcha:** `-ncmoe N` counts *all 52 layers* (Mamba, MoE and attention), not just the 23 MoE layers. `-ncmoe 30` left about half the experts on the GPU and OOMed at start; use a value >= 52 (we use 99).
+
+**Expert cache matters a lot** (163,840 context): `--moe-cache-mib 3072` gave 47.7 / 47.5 / 45.7 tok/s write (short / 4k / 32k prompt, ~940 read, 7.6 GB VRAM); `6144` gave 61.6 / 60.4 / 56.4 (~1100 read, 10.7 GB). More cache = faster, so context is bought with cache.
+
+### Context ladder (this machine, Cascade-3 IQ4_NL, VRAM after the long test)
+
+| Context | KV | moe-cache | Result | VRAM |
+|---|---|---|---|---|
+| 163,840 | FP16 | 6144 | 140k prompt: 880 read, 51 write, 130 s | 10.7 GB |
+| **262,144** | FP16 | 6144 | **running default.** Short/4k/32k: 62.5 / 60.0 / 58.9 write. 258k prompt: 673 read, 39.5 write, 386 s | 11.6-11.7 GB (~0.6 GB headroom) |
+| 524,288 | FP16 | 4608 | **do not use**: CUDA OOM at start | - |
+| 524,288 | q8_0 | 4608 | works: 500k prompt 515 read, **12.9 write**, 980 s (16 min) | 11.5-11.6 GB |
+| 1,048,576 | - | - | not tried (native max; q4_0 KV would be ~1.7 GB, but a full prompt would take ~35+ min) | - |
+
+Generation falls off sharply with prompt length (62 -> 51 at 140k -> 39 at 258k -> 13 at 500k), so a bigger window is a capacity option, not a speed one. The 524k config is saved as `~/models/cascade3/compose-524k-q8.yaml.txt` (rename to `compose.yaml` to use; it also has the old 4608 cache). `~/models/cascade3/try.sh CTX CACHE [kv flags]` restarts the server with a given context/cache and prints status, VRAM and CUDA errors.
+
+**Prefix reuse works** despite the Mamba layers: resending a 30k prompt with a different tail re-read only ~2k tokens (cache_n 27,976). Qwen4 reference: 61.5-69 write, ~1030 read, 45 at 140k, max context 163,840.
+
+**Verdict: a good fit when we need more context than Qwen4's 163,840.** At 262,144 it matches Qwen4's short-prompt speed (~60 tok/s) and reads ~1100 tok/s, and a 258k prompt is usable (39.5 tok/s). Trade-offs: no vision (no mmproj), no draft model, third-party quant, and coding/agent quality is untested (a real Claude Code tool-use run was not done). Qwen4 stays the default for everyday work; switch with `docker compose down` in one directory and `up -d` in the other (same port 8090, same API key, so only one at a time). Note `qwen-claude` reads `-c` and the key from `~/models/qwen4/compose.yaml`, so for Cascade-3 set its context/compaction by hand (`--compact-window`) and `ANTHROPIC_MODEL=Cascade3-30B-A3B`. Raw numbers: `~/models/cascade3/bench-results-iq4nl-*.txt`.
+
 ## Porting to a new machine (what's machine-specific)
 
 1. **Preconditions:** NVIDIA GPU with `nvidia-smi` working, Docker with `gpus: all` access *without sudo*, ~60 GB disk under `$HOME`, port 8090 free. No `cmake`/`nvcc` needed — everything runs in Docker.
