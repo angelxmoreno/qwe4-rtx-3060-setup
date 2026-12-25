@@ -6,6 +6,31 @@ Local Qwen4-35B-A3B inference server (llama.cpp, Docker) with vision and MTP dra
 
 **Full handoff plan:** [`qwen4-35b-llamacpp-setup-plan.md`](qwen4-35b-llamacpp-setup-plan.md) — every step, the exact commands, and the fallback settings that were ultimately not needed. This README is the distilled, current-state version.
 
+## Current default engine: Strata 0.2.42 (adopted 2026-12-24)
+
+[Strata](https://github.com/Niko1221/Strata) (MIT, MoE engine) in Docker, serving the **same GSQ-RCO IQ3_XXS files** (mounted read-only) at the same `-c 163840`, q4_0 KV. Same `bench.py` prompts, 3 runs each, both servers measured the same day:
+
+| Prompt | qwen4 (llama.cpp) read / write | Strata read / write |
+|---|---|---|
+| 59 tok | 101 / 56.4 tok/s | 201 / 140.7 tok/s |
+| 4,060 tok | 1,059 / 59.4 tok/s | 1,834 / 128.4 tok/s |
+| 32,060 tok | 1,082 / 56.7 tok/s | 1,808 / 123.2 tok/s |
+
+- Long prompts (Strata only, different text from the 2026-12-18 llama.cpp test): 140,057 tok read 1,616 / write 116.7; 162,057 tok read 1,566 / write 121.6. A fact planted at the top was recalled both times.
+- Spot checks passed: vision (two shapes, reader on CPU), one tool call via the Anthropic `/v1/messages` API.
+- VRAM ~11.4 GB. System RAM in use ~21-23 GB of 31 while loaded.
+- **204,800 context (the running setting)**, same day: 59 / 4,061 / 32,060 tok read 203 / 1,826 / 1,797 and wrote 131.1 / 123.5 / 115.8 tok/s; a 203,858 tok prompt read 1,524 and wrote 105.9, with the planted fact recalled. VRAM ~11.4 GB, no allocation failures. Vision and tool call passed.
+- A short real Claude Code session through `qwen-claude` (run a failing test, fix, re-run) succeeded.
+- Not tested: long multi-turn sessions, output quality beyond the checks above, sampler defaults (not matched to the llama.cpp `compose.yaml`).
+- **`PARALLEL: "2"` (running since 2026-12-25):** one connection wrote 137.1 / 127.8 / 115.3 tok/s at 59 / 4k / 32k; 2 requests together wrote 56 and 64 tok/s each. A 203,858 tok prompt recalled the planted fact (1 of 1); vision and tool call passed. RAM in use ~24 GB of 31 (~6 GB available). Results: `bench-results-strata-parallel2.txt`.
+- **`PARALLEL: "4"` (tried 2026-12-24, not kept):** one connection wrote 136.7 / 122.8 / 115.6 tok/s at 59 / 4k / 32k, the same as with 1 slot. 4k-token prompts sent together: 2 requests wrote 64 and 56 tok/s each; 4 wrote 36-47 each; total throughput including reading 95 (1) / 99 (2) / 131 (4) tok/s. System RAM in use rose from ~22 to ~26 GB of 31 (~4 GB available). The 203,858 tok single request recalled the planted fact on 1 of 2 runs (the failed run's answer was not captured). Several long contexts at once: not tested. Results: `bench-results-strata-parallel4*.txt`.
+- Setup: `~/models/strata/` (`compose.yaml`, key in `.env`, same key as llama.cpp; `bench-strata.py`, `check.py`); Docker volume `strata-data` is 19.3 GB. Port 8090, LAN-reachable and key-protected. Model ID `qwen4-35b-a3b-gsq-rco-iq3_xxs`. `FAMILY` must be `qwen4-35b-a3b` (`qwen` means Flash-Next). `restart: "no"`.
+- Start: `cd ~/models/strata && docker compose up -d`. Stop: `docker compose stop`.
+- Fall back to llama.cpp: `cd ~/models/strata && docker compose stop && docker start qwen4` (`qwen-claude` detects which is running).
+- Results: `~/models/qwen4/bench-results-strata.txt`, `bench-results-strata-checks.txt`, `bench-results-strata-200k.txt`, `bench-results-qwen4-2026-12-24.txt`.
+
+**The sections below describe the llama.cpp setup, now the fallback**, unless they say otherwise.
+
 ## What's where
 
 | Path | What it is |

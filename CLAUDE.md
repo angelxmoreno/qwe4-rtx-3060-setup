@@ -24,6 +24,7 @@ Read the README before changing anything about the server; it records the curren
 ## Key facts
 
 - Host: "omen", RTX 3060 12 GB, i5-12400F, 32 GB DDR4. Server: `http://127.0.0.1:8090` (key-protected; key in `compose.yaml`). Does not auto-start after reboot (`restart: "no"` is deliberate).
-- Current default: Qwen4-35B-A3B IQ3_XXS, `-c 163840`, q4_0 KV, `--moe-cache-mib 1024`, ~11.7/12 GB VRAM. Context ceiling on 12 GB is 163,840 — do not go higher.
+- Current default (2026-12-24): the same model files served by **Strata** (`~/models/strata/`, context 204,800, q4_0 KV, container `strata`); benchmark with `bench-strata.py` there (needs `API_KEY` from `.env`).
+- llama.cpp fallback: Qwen4-35B-A3B IQ3_XXS, `-c 163840`, q4_0 KV, `--moe-cache-mib 1024`, ~11.7/12 GB VRAM. Context ceiling for llama.cpp on 12 GB is 163,840 — do not go higher.
 - Cascade-3 (262,144 context) is the long-context option; trade-offs and switch procedure are in the README.
 - Keep README edits truthful and dated — it's a handoff document, and stale numbers here have already misled a rebuild once.

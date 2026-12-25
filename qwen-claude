@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Launch Claude Code against the Qwen4 llama.cpp server on "omen".
+# Launch Claude Code against the Qwen4 server on "omen" (Strata by default,
+# llama.cpp as fallback; detected from whichever is running).
 #
 #   qwen-claude --show                  print resolved settings and exit
 #   qwen-claude --compact-window N      auto-compact when context reaches N tokens
 #   qwen-claude --compact-on-error      only compact when the API rejects as too-long
 #   qwen-claude <other args>            passed through to the claude CLI
 #
-# Settings are derived live from compose.yaml on the server host:
+# Settings are derived live from the engine's compose.yaml on the server host:
 # locally, or over SSH from any other machine. Env overrides:
 #
 #   CLAUDE_SERVER=http://omen.local:8090   where the server is
@@ -17,7 +18,6 @@
 #   CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1  (same as --compact-on-error)
 set -euo pipefail
 
-DIR="${HOME}/models/qwen4"
 SSH_HOST="${QWEN_SSH_HOST:-omen.local}"
 COMPACT_WINDOW=""
 COMPACT_ON_ERROR=""
@@ -41,42 +41,51 @@ done
 get_val() { # $1=value-needle $2=compose-file
   awk -v n="$1" '{ for (i = 1; i < NF; i++) if ($i == n) { print $(i+1); exit } }' "$2"
 }
-CTX=""; SLOTS=""; KEY=""; DERIVED=0
-if [ -f "${DIR}/compose.yaml" ]; then
-  CFILE="${DIR}/compose.yaml"
-elif command -v ssh >/dev/null && ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_HOST" true 2>/dev/null; then
-  CFILE=$(mktemp)
-  ssh -o BatchMode=yes "$SSH_HOST" cat '/home/amoreno/models/qwen4/compose.yaml' > "$CFILE" || true
-else
-  CFILE=""
-fi
-
-if [ -n "$CFILE" ] && [ -s "$CFILE" ]; then
-  KEY=$(get_val '--api-key' "$CFILE" || true)
-  CTX=$(get_val '-c' "$CFILE" || true)
-  SLOTS=$(get_val '-np' "$CFILE" || true)
-  DERIVED=1
-  [ "$CFILE" != "${DIR}/compose.yaml" ] && rm -f "$CFILE"
-elif [ -z "$QWEN_KEY" ]; then
-  echo "warning: could not read compose.yaml (local or via ssh ${SSH_HOST}); using defaults" >&2
-fi
-CTX="${CLAUDE_MAX_CONTEXT:-${CTX:-65536}}"
-SLOTS="${SLOTS:-1}"
-PER_SLOT=$(( CTX / (SLOTS > 0 ? SLOTS : 1) ))
-
 # Server: loopback on omen itself, omen.local everywhere else.
 case "$(uname -n)" in
   omen*) SERVER="${CLAUDE_SERVER:-http://127.0.0.1:8090}" ;;
   *)     SERVER="${CLAUDE_SERVER:-http://omen.local:8090}"  ;;
 esac
 
+read_host() { # $1=path under the server's ~/models
+  if [ -f "${HOME}/models/$1" ]; then cat "${HOME}/models/$1"
+  elif command -v ssh >/dev/null; then
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_HOST" cat "/home/amoreno/models/$1" 2>/dev/null
+  fi
+}
+env_key() { read_host strata/.env | sed -n 's/^API_KEY=//p'; }
+llama_val() { get_val "$1" <(read_host qwen4/compose.yaml); }
+
+# Which engine is answering? Both share the port; only one runs at a time.
+KEY=$(env_key || true)
+[ -n "$KEY" ] || KEY=$(llama_val '--api-key' || true)
+KEY="${KEY:-${QWEN_KEY:-}}"
+MODELS=$(curl -s -m 5 -H "Authorization: Bearer ${KEY}" "${SERVER}/v1/models" || true)
+CTX=""; SLOTS=1; DERIVED=0
+if [ -z "$MODELS" ] || printf '%s' "$MODELS" | grep -q '"owned_by": *"strata"'; then
+  ENGINE=strata
+  MODEL=qwen4-35b-a3b-gsq-rco-iq3_xxs
+  CTX=$(read_host strata/compose.yaml | sed -n 's/^ *CONTEXT: *"\{0,1\}\([0-9]*\).*/\1/p' || true)
+else
+  ENGINE=llama.cpp
+  MODEL=qwen4
+  KEY=$(llama_val '--api-key' || true); KEY="${KEY:-${QWEN_KEY:-}}"
+  CTX=$(llama_val '-c' || true)
+  SLOTS=$(llama_val '-np' || true)
+fi
+[ -n "$CTX" ] && DERIVED=1
+CTX="${CLAUDE_MAX_CONTEXT:-${CTX:-65536}}"
+SLOTS="${SLOTS:-1}"
+PER_SLOT=$(( CTX / (SLOTS > 0 ? SLOTS : 1) ))
+
 # --- Show / sanity ---------------------------------------------------------
 print_settings() {
   printf 'server:       %s\n' "$SERVER"
+  printf 'engine:       %s\n' "$ENGINE"
   printf 'api-key:      %s\n' "${KEY:+${KEY:0:6}…derived}"
-  printf 'model:        qwen4\n'
+  printf 'model:        %s\n' "$MODEL"
   printf 'max context:  %s' "$PER_SLOT"
-  if [ "$DERIVED" = "1" ]; then printf ' (from -c %s / -np %s)' "$CTX" "$SLOTS"; else printf ' (default)'; fi
+  if [ "$DERIVED" = "1" ]; then printf ' (from compose.yaml)'; else printf ' (default)'; fi
   if [ -n "$COMPACT_WINDOW" ]; then printf ', auto-compact at %s' "$COMPACT_WINDOW"; fi
   if [ -n "$COMPACT_ON_ERROR" ]; then printf ', compact-on-API-error'; fi
   printf '\n'
@@ -84,9 +93,9 @@ print_settings() {
 print_settings
 [ "${MODE_SHOW:-}" = "1" ] && exit 0
 
-[ -n "$KEY" ] || echo "warning: no --api-key found; sending unauthenticated" >&2
-curl -sf -m 5 "${SERVER}/health" | grep -q '"ok"' || {
-  echo "server not reachable at ${SERVER} — is it running? (on omen: cd ~/models/qwen4 && docker compose up -d)" >&2
+[ -n "$KEY" ] || echo "warning: no API key found; sending unauthenticated" >&2
+curl -sf -m 5 "${SERVER}/health" >/dev/null || {
+  echo "server not reachable at ${SERVER} — is it running? (on omen: cd ~/models/strata && docker compose up -d)" >&2
   exit 1
 }
 
@@ -97,11 +106,11 @@ EXTRA_ENV=()
 
 exec env \
   ANTHROPIC_BASE_URL="$SERVER" \
-  ANTHROPIC_AUTH_TOKEN="${KEY:-${QWEN_KEY:-}}" \
-  ANTHROPIC_MODEL=qwen4 \
-  ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4 \
-  ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4 \
-  ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
+  ANTHROPIC_AUTH_TOKEN="$KEY" \
+  ANTHROPIC_MODEL="$MODEL" \
+  ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL" \
+  ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL" \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL" \
   CLAUDE_CODE_MAX_CONTEXT_TOKENS="$PER_SLOT" \
   API_TIMEOUT_MS=600000 \
   ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
