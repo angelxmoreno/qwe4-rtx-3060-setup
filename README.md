@@ -245,6 +245,25 @@ Generation falls off sharply with prompt length (62 -> 51 at 140k -> 39 at 258k 
 
 **Verdict: a good fit when we need more context than Qwen4's 163,840.** At 262,144 it matches Qwen4's short-prompt speed (~60 tok/s) and reads ~1100 tok/s, and a 258k prompt is usable (39.5 tok/s). Trade-offs: no vision (no mmproj), no draft model, third-party quant, and coding/agent quality is untested (a real Claude Code tool-use run was not done). Qwen4 stays the default for everyday work; switch with `docker compose down` in one directory and `up -d` in the other (same port 8090, same API key, so only one at a time). Note `qwen-claude` reads `-c` and the key from `~/models/qwen4/compose.yaml`, so for Cascade-3 set its context/compaction by hand (`--compact-window`) and `ANTHROPIC_MODEL=Cascade3-30B-A3B`. Raw numbers: `~/models/cascade3/bench-results-iq4nl-*.txt`.
 
+## Alternative engine evaluated: LocalMaxxer 0.2.0 (2026-12-24) — not adopted
+
+[LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer) is a desktop app (MIT) with its own Rust/Vulkan engine for MoE expert offloading. Its README claims 115 tok/s chat on an RTX 3060; **on this machine it wrote at ~14–15 tok/s**, far below our llama.cpp server.
+
+Tested: its Standard 4-bit model (`ggml-org` Qwen4-35B-A3B `Q4_K_M`, 32.9 GB) plus its turbo drafter, max-speed mode (`LMX_ALLCORES`), 163,840 context. Medians of 3 runs:
+
+| Prompt | LocalMaxxer read / write | Qwen4 on llama.cpp read / write (table above, not re-run) |
+|---|---|---|
+| ~60 tok | 33 / 15.5 tok/s | 107 / 69.4 tok/s |
+| ~4k tok | 177 / 14.1 tok/s | 1,034 / 61.7 tok/s |
+| ~32k tok | 171 / 13.8 tok/s (~3 min to first token) | 1,031 / 61.5 tok/s |
+
+- **40,960 context made no real difference** (write 15.2 / 13.9 / 13.7, read 32 / 179 / 174).
+- **Default mode was no better** (partial run, 163,840: short prompt 20.5 write / 63 read; two 4k runs 14–16 write / 76–103 read).
+- **No API server** in this version ([issue #5](https://github.com/LocalMaxxer/LocalMaxxer/issues/5) asks for one), so it couldn't serve `qwen-claude` or the LAN even if it were fast.
+- **Limits of the test:** the engine was driven headlessly by our own script, not through the desktop UI; replies capped at 300 tokens (1,000 in the default-mode run and in our Qwen4 benchmark); 4-bit model vs our IQ3_XXS; answer quality and its 2-bit model not tried.
+
+Kept on disk in `~/models/localmaxxer/` (~32 GB): unpacked release (installer not run, no system changes), models, `download.sh`, `bench.py [context] [default|maxspeed]` (stop Qwen4 first) and raw results (`bench-results-163k-default.txt`, `bench-results-{163840,40960}-maxspeed.txt`). Worth another look only if a later release adds an API and is much faster on this card.
+
 ## Porting to a new machine (what's machine-specific)
 
 1. **Preconditions:** NVIDIA GPU with `nvidia-smi` working, Docker with `gpus: all` access *without sudo*, ~60 GB disk under `$HOME`, port 8090 free. No `cmake`/`nvcc` needed — everything runs in Docker.
