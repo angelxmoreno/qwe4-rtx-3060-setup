@@ -289,6 +289,37 @@ Tested: its Standard 4-bit model (`ggml-org` Qwen4-35B-A3B `Q4_K_M`, 32.9 GB) pl
 
 Kept on disk in `~/models/localmaxxer/` (~32 GB): unpacked release (installer not run, no system changes), models, `download.sh`, `bench.py [context] [default|maxspeed]` (stop Qwen4 first) and raw results (`bench-results-163k-default.txt`, `bench-results-{163840,40960}-maxspeed.txt`). Worth another look only if a later release adds an API and is much faster on this card.
 
+## Alternative model evaluated: Fermion Research Neutrino-2 (2026-12-27) — not adopted
+
+[Neutrino-2](https://www.fermionresearch.com/research/neutrino-2/) is a 26.4B "looped" reasoning model (layers reused per token) in 4.80 GB, built on Inkling-2-Mini, served by `pip install fermion-research` (tested 0.3.42; the package is Apache-2.0 but its KV and kernels ship as compiled binaries; weights under the Fermion Community License 1.1). **It runs well on the 3060, but in this test it was slower and less reliable at coding with tools than Qwen4 on Strata.**
+
+**Coding with tools** (3 small Python tasks × 3 runs per round, scored by hidden tests):
+
+| Setup | Passed |
+|---|---|
+| Qwen4 on Strata | **15 / 18** (8/9, 7/9) |
+| Neutrino-2, `medium` effort (default) | **9 / 18** (3/9 at 131k, 1 slot; 6/9 at 65k, 4 slots) |
+| Neutrino-2, `high` effort (65k, 4 slots) | **6 / 9** |
+
+- **It sometimes quit early:** 3 of 27 Neutrino-2 runs ended without writing any file, and one of those claimed "Tests pass (3/3)" without having run them. None of the 18 Strata runs did this.
+- **Time for nine tasks, two at once:** Strata 179 s, Neutrino-2 `medium` 246 s, `high` 473 s. `high` also produced about twice the output.
+- No malformed tool calls were logged.
+
+**Speed** (131k context, `--kv compact`, one request at a time, medians of 3 runs, 1,000 output tokens):
+
+| Prompt | Neutrino-2 read / write | Qwen4 on Strata read / write (2026-12-24, 204,800 context, not re-run) |
+|---|---|---|
+| ~60 tok | 348 / 94.1 tok/s | 203 / 131.1 tok/s |
+| ~4k tok | 1,769 / 81.2 tok/s | 1,826 / 123.5 tok/s |
+| ~32k tok | 1,614 / 63.9 tok/s | 1,797 / 115.8 tok/s |
+
+- **Long prompts:** a fact planted at the top was recalled 3 of 3 times (59,504 tok: write 51.2 tok/s; 126,661 tok, twice: write ~39 tok/s, ~100 s to read).
+- **Memory:** ~10.9 GB VRAM after the long tests at 131k; 11.6 GB at 65k with 4 slots.
+- **API:** OpenAI-style `/v1/chat/completions` with tools; no image input. No `/v1/messages` is documented, so `qwen-claude` would need a translating proxy.
+- **Limits of the test:** small tasks and samples; Claude Code, long multi-turn sessions and larger codebases not tried.
+
+Kept on disk in `~/models/neutrino2/` (4.6 GB, plus the 1.65 GB `neutrino2:0.3.42` image): `compose.yaml` (port 8095, API key in `.env`), `bench.py`, `checks.py`, `agent.py`, `tasks/`, logs and transcripts. To run it again: `cd ~/models/strata && docker compose stop`, then `cd ~/models/neutrino2 && docker compose up -d`. The last coding rounds set `CTX=65k EXTRA="--parallel 4"` in the environment.
+
 ## Porting to a new machine (what's machine-specific)
 
 1. **Preconditions:** NVIDIA GPU with `nvidia-smi` working, Docker with `gpus: all` access *without sudo*, ~60 GB disk under `$HOME`, port 8090 free. No `cmake`/`nvcc` needed — everything runs in Docker.
